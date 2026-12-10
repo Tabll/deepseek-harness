@@ -7,6 +7,7 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
+  SessionDeleteValue,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSearchFrame,
@@ -553,6 +554,19 @@ export class SessionManager {
     const result = await this.remote.session.rename({ sessionId, title })
     if (result.ok) {
       this.projectionStore(sessionId).apply('title', result.value.title, SessionSeq(result.value.seq))
+    }
+    return result
+  }
+
+  /**
+   * Permanently delete one archived Session and remove it from the local list immediately.
+   * @param sessionId - archived Session to delete.
+   * @returns deletion confirmation or the Remote failure.
+   */
+  async delete(sessionId: SessionId): Promise<RemoteResult<SessionDeleteValue>> {
+    const result = await this.remote.session.delete({ sessionId })
+    if (result.ok) {
+      this.handleSessionRemoved(sessionId)
     }
     return result
   }

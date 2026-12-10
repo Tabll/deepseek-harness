@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -13,6 +13,7 @@ import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import type {} from '@deepseek-ai/dsh-workspace'
 
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
@@ -117,6 +118,9 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
+  private readonly handles = new Map<SessionId, AgentHandle>()
+  private readonly disposals = new Map<SessionId, Promise<void>>()
+  private readonly releasing = new Set<SessionId>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
 
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
@@ -142,6 +146,65 @@ export class ApiSessionAgentController {
       if ('error' in found) throw found.error
       return found.agent.ctx
     })
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (this.handles.get(agent.id)?.agent === agent) this.handles.delete(agent.id)
+    })
+    ctx.on('workspace/session-stop', async ({ sessionIds }) => {
+      await Promise.all(sessionIds.map(id => this.disposeLive(id)))
+    })
+  }
+
+  /**
+   * Retain the owner handle for an Agent created or resumed by this controller
+   * so lifecycle teardown (`workspace/session-stop`) can dispose it.
+   * @param handle - owned handle returned by `ctx.agents`.
+   * @returns the handle's live Agent.
+   */
+  trackHandle(handle: AgentHandle): Agent {
+    this.handles.set(handle.agent.id, handle)
+    return handle.agent
+  }
+
+  /**
+   * Whether `sessionId`'s live Agent is currently being released in response to
+   * `workspace/session-stop` (archival stop or permanent deletion).
+   * @param sessionId - Session identity to test.
+   * @returns `true` while an owned handle disposal triggered by `workspace/session-stop` is in flight.
+   */
+  isReleasing(sessionId: SessionId): boolean {
+    return this.releasing.has(sessionId)
+  }
+
+  /**
+   * Dispose the controller-owned live Agent for `sessionId`, when one is active.
+   * Awaits any concurrent resume or in-flight disposal so callers taking a
+   * persistence write lock after `workspace/session-stop` do not race teardown.
+   * @param sessionId - Session whose owned Agent should be torn down.
+   * @returns `true` when an owned Agent was disposed, `false` otherwise.
+   */
+  async disposeLive(sessionId: SessionId): Promise<boolean> {
+    const pendingResume = this.resumes.get(sessionId)
+    if (pendingResume !== undefined) {
+      await pendingResume.catch((_error: unknown) => {
+        // A failed concurrent resume leaves no live Agent to dispose.
+      })
+    }
+    const inFlight = this.disposals.get(sessionId)
+    if (inFlight !== undefined) {
+      await inFlight
+      return false
+    }
+    const handle = this.handles.get(sessionId)
+    if (handle === undefined) return false
+    this.handles.delete(sessionId)
+    this.releasing.add(sessionId)
+    const disposal = Promise.resolve(handle.dispose()).finally(() => {
+      this.releasing.delete(sessionId)
+      if (this.disposals.get(sessionId) === disposal) this.disposals.delete(sessionId)
+    })
+    this.disposals.set(sessionId, disposal)
+    await disposal
+    return true
   }
 
   /**
@@ -244,6 +307,25 @@ export class ApiSessionAgentController {
   }
 
   /**
+   * Serialize a destructive lifecycle operation for one Session behind pending
+   * claims and any in-flight resume.
+   * @param sessionId - Session identity to serialize on.
+   * @param operation - cleanup executed once prior claims and resumes settle.
+   * @returns the operation result.
+   */
+  runExclusive<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
+    return this.inOrder(sessionId, async () => {
+      const pendingResume = this.resumes.get(sessionId)
+      if (pendingResume !== undefined) {
+        await pendingResume.catch((_error: unknown) => {
+          // A failed concurrent resume leaves no live Agent to dispose before deletion.
+        })
+      }
+      return await operation()
+    })
+  }
+
+  /**
    * Serialize image admission and model selection for one Agent.
    * @param agent - live Agent that owns the serialization chain.
    * @param operation - asynchronous operation admitted after prior work settles.
@@ -312,11 +394,11 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
+    return this.trackHandle(await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
@@ -367,11 +449,11 @@ export class ApiSessionAgentController {
     if (!reusable) return this.createMinted(request.cwd, composition)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
+      return this.trackHandle(await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })).agent
+      }))
     } catch (error: unknown) {
       if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
@@ -442,7 +524,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return (await this.ctx.agents.create({
+    return this.trackHandle(await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       meta: {
@@ -450,7 +532,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   /** The canonical spelling of a project directory, which new headers record; see SessionHeader.cwd. */

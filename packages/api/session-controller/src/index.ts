@@ -6,6 +6,7 @@ import z from '@deepseek-ai/schemastery'
 import { errorChain, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
@@ -33,6 +34,8 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionFollowFrame,
   SessionFollowRequest,
   SessionForkRequest,
@@ -170,7 +173,17 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
-      ctx.emit('api-session/removed', session.id)
+      if (!this.agents.isReleasing(session.id)) {
+        ctx.emit('api-session/removed', session.id)
+      }
+    })
+    ctx.on('workspace/session-deleted', ({ sessionIds }) => {
+      for (const sessionId of sessionIds) {
+        ctx.emit('api-session/removed', sessionId)
+      }
+      const cache = ctx.get('sessionProjectionCache')
+      if (cache === undefined) return
+      return Promise.all(sessionIds.map(sessionId => cache.delete(sessionId))).then(() => undefined)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
       if (ctx.sessions.get(agent.id) === agent.session) {
@@ -305,6 +318,16 @@ export class SessionController extends TypertRemoteService {
    */
   forkSession(sessionId: SessionId, plan: ForkPlanner): Promise<SessionForkValue> {
     return this.commands.forkSession(sessionId, plan)
+  }
+
+  /**
+   * Permanently delete one archived, inactive ordinary Session and its stored log.
+   * @param request - archived Session identity to delete.
+   * @returns deletion confirmation.
+   */
+  @Remote('delete')
+  delete(request: SessionDeleteRequest): Promise<SessionDeleteValue> {
+    return this.commands.delete(request)
   }
 
   /**

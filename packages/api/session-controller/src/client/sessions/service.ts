@@ -514,6 +514,16 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Permanently delete one archived Session on the Host and drop it from the catalog.
+   * @param sessionId - archived Session to delete.
+   */
+  async delete(sessionId: SessionId): Promise<void> {
+    const result = await this.manager.delete(sessionId)
+    if (!result.ok) throw new Error(result.error.message)
+    this.projectList()
+  }
+
+  /**
    * Borrow an already-retained Agent-scoped Context.
    * @param id - session id (the agent identity — 1:1 same axis).
    * @returns the scoped Context, or undefined without a retained generation.

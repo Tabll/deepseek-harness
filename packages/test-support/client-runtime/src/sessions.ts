@@ -340,7 +340,7 @@ export class TestSessions implements ISessions {
 
   /** Calls observed on the service-level face, newest last. */
   readonly calls: {
-    method: 'create' | 'refreshProjections' | 'refresh' | 'searchStream' | 'fork'
+    method: 'create' | 'refreshProjections' | 'refresh' | 'searchStream' | 'fork' | 'delete'
     args: unknown[]
   }[] = []
 
@@ -740,6 +740,16 @@ export class TestSessions implements ISessions {
   fork(opts: Parameters<ISessions['fork']>[0]): Promise<SessionId> {
     this.calls.push({ method: 'fork', args: [opts] })
     return Promise.resolve(opts.sessionId)
+  }
+
+  /**
+   * Recorded delete stub for tests exercising archived Session deletion.
+   * @param sessionId - archived Session id.
+   * @returns resolution after recording the call.
+   */
+  delete(sessionId: SessionId): Promise<void> {
+    this.calls.push({ method: 'delete', args: [sessionId] })
+    return Promise.resolve()
   }
 
   /**

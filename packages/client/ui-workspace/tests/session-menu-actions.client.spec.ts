@@ -31,8 +31,11 @@ function bench() {
     return source
   }
   ctx.provide('remoteAccess', { source: (_kind: string, _id: string, action: string) => access(action) } as never)
-  const actions = { pinSession: vi.fn(), unpinSession: vi.fn(), archiveSession: vi.fn(), unarchiveSession: vi.fn(),
-    forkSession: vi.fn(), requestSessionRename: vi.fn(), copySessionId: vi.fn(async () => {}), markSession: vi.fn() }
+  const actions = {
+    pinSession: vi.fn(), unpinSession: vi.fn(), archiveSession: vi.fn(), unarchiveSession: vi.fn(),
+    requestSessionDelete: vi.fn(), forkSession: vi.fn(), requestSessionRename: vi.fn(),
+    copySessionId: vi.fn(async () => {}), markSession: vi.fn(),
+  }
   const fiber = ctx.plugin({ apply: (plugin: Context) => { registerSessionMenus(plugin, actions) } })
   const target = { kind: 'session' as const, value: { sessionId: brandString<SessionId>('background'), displayTitle: 'Background' } }
   const open = () => registry.resolve(target)
@@ -69,11 +72,16 @@ it('preserves built-in order, groups, icons, command identities, and captured ac
   const restore = b.open()
   b.list.set({ ...b.list.getSnapshot(), archivedSessionIds: [b.target.value.sessionId] })
   expect(restore.source.getSnapshot().some(item => item.id === 'session.pin/pin')).toBe(false)
-  const archive = restore.source.getSnapshot().at(-1)!
+  const items = restore.source.getSnapshot()
+  const archive = items.at(-2)!
   expect(archive).toMatchObject({ label: 'Unarchive session' })
   expect(archive.commandId).toBeUndefined()
   restore.select(archive.id)
   expect(b.actions.unarchiveSession).toHaveBeenCalledWith('background')
+  const del = items.at(-1)!
+  expect(del).toMatchObject({ id: 'session.delete/delete', label: 'Delete session', danger: true })
+  b.open().select(del.id)
+  expect(b.actions.requestSessionDelete).toHaveBeenCalledWith('background', 'Background')
 })
 
 it('reacts to permission and locale updates, prevents withdrawn actions, and disposes subscriptions', async () => {

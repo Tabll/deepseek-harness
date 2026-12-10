@@ -25,11 +25,15 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
   RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
+  SessionDeleteConfirmInjected, SessionDeleteConfirmRequest,
   SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
+import {
+  DeleteSessionRowButton, SessionDeleteConfirmDialog,
+} from '../src/client/session-actions/DeleteSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -743,5 +747,81 @@ describe('RowActionToast', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('DeleteSessionRowButton and SessionDeleteConfirmDialog', () => {
+  it('renders only for archived sessions with delete access and requests confirmation', () => {
+    const archived = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const useArchived = bindSnapshotSelector(archived)
+    const requestSessionDelete = vi.fn()
+    const { container } = render(
+      <DeleteSessionRowButton
+        {...actionRow}
+        useArchived={useArchived}
+        requestSessionDelete={requestSessionDelete}
+      />,
+    )
+    expect(container.querySelector('button')).toBeNull()
+
+    act(() => { archived.set(new Set([ROW.sessionId])) })
+    const button = screen.getByRole('button', { name: '删除会话' })
+    fireEvent.click(button)
+    expect(requestSessionDelete).toHaveBeenCalledWith(ROW.sessionId, ROW.displayTitle)
+  })
+
+  it('hides the hover button when session/delete access is withheld', () => {
+    const archived = createSnapshotStore<ReadonlySet<SessionId>>(new Set([ROW.sessionId]))
+    const useArchived = bindSnapshotSelector(archived)
+    const { container } = render(
+      <DeleteSessionRowButton
+        {...actionRow}
+        useSessionAccess={(_id, action) => action !== 'session/delete'}
+        useArchived={useArchived}
+        requestSessionDelete={vi.fn()}
+      />,
+    )
+    expect(container.querySelector('button')).toBeNull()
+  })
+
+  it('confirms deletion with pending status, surfaces errors, and allows cancel', async () => {
+    const request = createSnapshotStore<SessionDeleteConfirmRequest | null>(null)
+    const settleSessionDelete = vi.fn(() => { request.set(null) })
+    const pending = Promise.withResolvers<undefined>()
+    const deleteSession = vi.fn<SessionDeleteConfirmInjected['deleteSession']>()
+      .mockRejectedValueOnce(new Error('session is locked'))
+      .mockImplementationOnce(async () => { await pending.promise })
+
+    render(
+      <SessionDeleteConfirmDialog
+        {...overlay}
+        useDeleteRequest={bindSnapshotSelector(request)}
+        settleSessionDelete={settleSessionDelete}
+        deleteSession={deleteSession}
+      />,
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    act(() => { request.set({ sessionId: sid('arch-1'), displayTitle: '旧归档会话' }) })
+    expect(screen.getByRole('dialog', { name: '删除此会话？' })).toBeTruthy()
+    expect(screen.getByText(/旧归档会话/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    act(() => { request.set({ sessionId: sid('arch-1'), displayTitle: '旧归档会话' }) })
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('session is locked') })
+    expect(screen.getByRole('dialog', { name: '删除此会话？' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).toHaveBeenCalledTimes(1)
+
+    await act(async () => { pending.resolve(undefined) })
+    expect(settleSessionDelete).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })

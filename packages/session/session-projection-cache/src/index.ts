@@ -221,6 +221,21 @@ export class SessionProjectionCache extends Service {
     )
   }
 
+  /**
+   * Remove any cached projection record for a deleted Session. Ordered on the
+   * domain write chain behind earlier detach flushes and fail-soft like other
+   * cache mutations.
+   * @param id - deleted Session identity.
+   * @returns resolution once the cache deletion attempt settles.
+   */
+  async delete(id: SessionId): Promise<void> {
+    if (this.table === undefined) return
+    try {
+      await this.table.delete(id)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`session projection cache: deleting checkpoint for "${id}" failed: ${String(error)}`)
+    }
+  }
   // --- write-behind (throttle + mandatory points) ---
 
   private installWritePath(): void {

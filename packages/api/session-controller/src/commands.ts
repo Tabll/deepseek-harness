@@ -25,7 +25,14 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import {
+  WorkspaceSessionDeleteFailedError,
+  WorkspaceSessionDeleteOriginError,
+  WorkspaceSessionDeleteUnsupportedError,
+  WorkspaceSessionReleaseTimeoutError,
+  WorkspaceUnknownSessionError,
+  type Workspace,
+} from '@deepseek-ai/dsh-workspace'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
@@ -43,6 +50,8 @@ import type {
   SessionCancelValue,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionForkRequest,
   SessionForkValue,
   SessionPromptRequest,
@@ -317,14 +326,14 @@ export class SessionCommandController {
           ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
         },
       })
-      await agents.createFromData(child, {
+      this.agents.trackHandle(await agents.createFromData(child, {
         agentOptions,
         setup: async (agentCtx, agent) => {
           await chosen.beforePresetMount?.(agentCtx, agent)
           await composition.setup(agentCtx, agent)
           await chosen.afterPresetMount?.(agentCtx, agent)
         },
-      })
+      }))
     } catch (error) {
       // TODO: once Sessions can be deleted, delete `childId` here when `createFromData` failed after `data.fork` stored it.
       throw new RemoteError('gateway/internal', `failed to fork session "${sessionId}": ${String(error)}`, {})
@@ -341,6 +350,68 @@ export class SessionCommandController {
       }
     }
     return { sessionId: childId }
+  }
+
+  /**
+   * Permanently delete one archived, inactive ordinary Session and its
+   * subagent and side-conversation descendants through the Workspace registry.
+   * @param request - archived Session identity to delete.
+   * @returns deletion confirmation.
+   */
+  async delete(request: SessionDeleteRequest): Promise<SessionDeleteValue> {
+    const { sessionId } = request
+    if (!this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+      throw new RemoteError('session/not-archived', `session "${sessionId}" must be archived before deletion`, { sessionId })
+    }
+    return this.agents.runExclusive(sessionId, async () => {
+      if (!this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+        throw new RemoteError('session/not-archived', `session "${sessionId}" must be archived before deletion`, { sessionId })
+      }
+      const activity = await this.ctx.waterfall(
+        'workspace/session-activity', { sessionId }, () => Promise.resolve([]),
+      )
+      if (activity.length > 0) {
+        throw new RemoteError('session/agent-busy', `session "${sessionId}" still has active work`, {
+          reason: 'session still has active work',
+        })
+      }
+      try {
+        await this.ctx.workspaceRegistry.deleteSession(sessionId)
+      } catch (error: unknown) {
+        this.rejectDeletion(sessionId, error)
+      }
+      return { deleted: true }
+    })
+  }
+
+  private rejectDeletion(sessionId: SessionId, error: unknown): never {
+    if (remoteErrorOf(error) !== undefined) throw error
+    if (error instanceof WorkspaceUnknownSessionError) {
+      throw new RemoteError('session/not-found', error.message, { sessionId }, { cause: error })
+    }
+    if (error instanceof WorkspaceSessionDeleteOriginError) {
+      throw apiSessionSubagentOwnershipError(sessionId)
+    }
+    if (error instanceof WorkspaceSessionReleaseTimeoutError) {
+      throw new RemoteError(
+        'session/agent-busy',
+        error.message,
+        { reason: 'releasing live session timed out' },
+        { cause: error },
+      )
+    }
+    if (error instanceof Error && error.name === 'SessionAlreadyOwnedError') {
+      throw new RemoteError('session/writer-held', error.message, { sessionId }, { cause: error })
+    }
+    if (error instanceof WorkspaceSessionDeleteUnsupportedError || error instanceof WorkspaceSessionDeleteFailedError) {
+      throw new RemoteError('gateway/internal', error.message, {}, { cause: error })
+    }
+    throw new RemoteError(
+      'gateway/internal',
+      `failed to delete session "${sessionId}": ${String(error)}`,
+      {},
+      { cause: error },
+    )
   }
 
   /**
